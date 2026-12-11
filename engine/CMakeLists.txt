@@ -65,6 +65,13 @@ if(STRATA_PORTABLE AND MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 
+# Windows gives a program's main thread a 1 MiB stack where Linux gives 8 MiB. The verify-window capture with
+# --draft dflash2 keeps more than that on the stack, and strata.exe died with 0xC00000FD (stack overflow) on the
+# first generation. 32 MiB leaves headroom over the Linux default.
+if(MSVC)
+  string(APPEND CMAKE_EXE_LINKER_FLAGS " /STACK:33554432")
+endif()
+
 # #3202: Windows hands a program its command line in the system's ANSI code page (cp1251 / cp866 on a Russian Windows, cp1252 on an
 # English one), but the engine reads every path as UTF-8 (the run configs and the server write UTF-8). A model folder with
 # Cyrillic letters arrived as other bytes, or as "?" where the page has no such letter, and the model did not open. This manifest
@@ -141,6 +148,9 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
     endif()
   else()
     set(_strata_window_max_t ${STRATA_WINDOW_MAX_T})
+  endif()
+  if(STRATA_ENABLE_HIP AND _strata_window_max_t GREATER 16)
+    message(FATAL_ERROR "STRATA_WINDOW_MAX_T=${_strata_window_max_t}: windows past 16 rows are built for CUDA only; use 16 or auto for HIP")
   endif()
   add_compile_definitions(STRATA_VERIFY_MAX_T=${_strata_window_max_t})
   message(STATUS "Strata: verify / batch windows hold up to ${_strata_window_max_t} rows")
@@ -603,6 +613,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(i8_expert_rule_test tests/prefill/i8_expert_rule_test.cpp)
   target_include_directories(i8_expert_rule_test PRIVATE include)
   add_test(NAME i8_expert_rule_test COMMAND i8_expert_rule_test)
+  # tile-6 gate selection as a host-only table (cc / formats / shape / build / env -> stock or tile 6); no GPU, no model
+  add_executable(i8t_gate_table_test tests/prefill/i8t_gate_table_test.cpp)
+  target_include_directories(i8t_gate_table_test PRIVATE include)
+  add_test(NAME i8t_gate_table_test COMMAND i8t_gate_table_test)
   # which kernels carry one Qwen3.6 layer's prompt experts (strata-q36): fused > int8 (switch set to 1) > MMQ > int8 > grouped, in a build with and without MMQ (header-only, no GPU)
   add_executable(q36_prompt_route_test tests/prefill/q36_prompt_route_test.cpp)
   target_include_directories(q36_prompt_route_test PRIVATE include)

@@ -423,7 +423,10 @@ inline bool moe_sh9_type_ok(int ty) {
 #ifdef STRATA_Q6K_EXPERTS
         || ty == 14
 #endif
-        || ty == 8;
+        || ty == 8
+        // alesha-pro fork wave4: the GSQ-RCO / Unsloth IQ expert types (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ1_S 19 excluded,
+        // IQ4_NL 20, IQ3_S 21, IQ2_S 22, IQ4_XS 23, IQ1_M 29)
+        || ty == 16 || ty == 17 || ty == 18 || ty == 20 || ty == 21 || ty == 22 || ty == 23 || ty == 29;
 }
 
 }  // namespace

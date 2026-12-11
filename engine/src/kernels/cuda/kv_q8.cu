@@ -149,6 +149,20 @@ __global__ void kv_append_q8_group_kernel(KvAppendQ8Groups groups, const int32_t
 #endif
     );
 }
+// alesha-pro fork (cuda batch c4/c8): several slots' appends in one launch - blockIdx.z = (group * max_tok + token) * 2 + (K / V);
+// a token past its group's count leaves (the whole block); each block runs the body of its group's own call
+__global__ void kv_append_q8_slot_groups_kernel(KvQ8Groups gr, int max_tok, int step_stride, int cur_stride, int kv_heads,
+                                                int head_dim, int page_size STRATA_KVF8_PARAM(fp8)) {
+    const int z = blockIdx.z >> 1, gi = z / max_tok, j = z - gi * max_tok;
+    if (j >= gr.ntok[gi]) return;
+    kv_append_q8_body(gr.k_q[gi], gr.v_q[gi], gr.k_scale[gi], gr.v_scale[gi], gr.table[gi],
+                      gr.step[gi] + (size_t) j * step_stride, gr.kcur[gi] + (size_t) j * cur_stride,
+                      gr.vcur[gi] + (size_t) j * cur_stride, kv_heads, head_dim, page_size, gr.host[gi], (blockIdx.z & 1) != 0
+#if defined(STRATA_KV_FP8)
+                      , fp8
+#endif
+    );
+}
 #endif  // __HIPCC__
 
 // One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).  This is the gather
@@ -287,6 +301,23 @@ void kv_append_q8_groups(const KvAppendQ8Groups& groups, const int32_t* step, in
         groups, step, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size STRATA_KVF8_ARG);
     check("kv_append_q8 (groups) launch");
+}
+bool kv_append_q8_groups(const KvQ8Groups& g, int step_stride, int cur_stride, const QsaShapes& s, void* stream) {
+    validate(s, "kv_append_q8 (slot groups)");
+    if (g.n < 1 || g.n > KvQ8Groups::kMax) return false;
+    int max_tok = 0;
+    for (int i = 0; i < g.n; ++i) {
+        if (g.ntok[i] < 1 || !g.k_q[i] || !g.v_q[i] || !g.k_scale[i] || !g.v_scale[i] || !g.table[i] || !g.step[i]) return false;
+        for (int j = 0; j < i; ++j)   // one slot a group: no two groups write one pool
+            if (g.k_q[j] == g.k_q[i] || g.v_q[j] == g.v_q[i]) return false;
+        max_tok = max_tok > g.ntok[i] ? max_tok : g.ntok[i];
+    }
+    if ((long long) g.n * max_tok * 2 > 65535) return false;
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * g.n * max_tok));
+    kv_append_q8_slot_groups_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        g, max_tok, step_stride, cur_stride, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size STRATA_KVF8_ARG);
+    check("kv_append_q8 (slot groups) launch");
+    return true;
 }
 #endif  // !__HIPCC__
 

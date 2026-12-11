@@ -52,6 +52,11 @@ public:
     static constexpr int WAYS = 8;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
+    ~SuffixDrafter();
+    SuffixDrafter(SuffixDrafter&&) noexcept;
+    SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
+    SuffixDrafter(const SuffixDrafter&) = delete;
+    SuffixDrafter& operator=(const SuffixDrafter&) = delete;
 
     /// The index of a drafter made after this call (REVIEW-NV M3): true = the #8211 index (8 ways, the 6-gram table, the cursor hint; about 3x the
     /// released index memory), false = the 0.1.75.1 index (4 ways of the trigram table only; the same proposals as released).  The engines set it
@@ -59,11 +64,6 @@ public:
     /// SYCL keep the released index.  STRATA_SUFFIX_V2=0 / 1 wins over it.  Unset (tests, tools): true.
     static void set_v2_default(bool on);
     static bool v2_default();
-    ~SuffixDrafter();
-    SuffixDrafter(SuffixDrafter&&) noexcept;
-    SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
-    SuffixDrafter(const SuffixDrafter&) = delete;
-    SuffixDrafter& operator=(const SuffixDrafter&) = delete;
 
     void reset();
     /// Add tokens to the history (the prompt, then every accepted token).

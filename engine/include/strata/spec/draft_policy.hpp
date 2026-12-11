@@ -26,6 +26,8 @@
 // between requests of one run; whole-run means of three runs agreed within 0.3-1.8 %, phaseA-tests/par/RESULTS-REPEAT.md).
 #pragma once
 
+#include "strata/kernels/window_limits.hpp"
+
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -81,6 +83,24 @@ struct HeapBox {
 /// ones ("late"); the table uses the fresh rounds only when the late ones differ from them by more than kStateTol in some size that has min_n of
 /// both (a state effect), and all rounds otherwise (the engine does not need the split on a machine that has no such difference, and more rounds
 /// measure the rare sizes better).
+// The window sizes a lookup or chained window may use (bit t = size t, t = 0..127): sizes up to 64 in a wide build.
+struct SizeMask {
+    uint64_t w[2] = {~0ull, ~0ull};
+    static SizeMask none() { SizeMask m; m.w[0] = m.w[1] = 0; return m; }
+    bool test(int t) const { return t >= 0 && t < 128 && ((w[t >> 6] >> (t & 63)) & 1ull); }
+    void set(int t) { if (t >= 0 && t < 128) w[t >> 6] |= 1ull << (t & 63); }
+    void clear(int t) { if (t >= 0 && t < 128) w[t >> 6] &= ~(1ull << (t & 63)); }
+    /// sizes 0..t only
+    SizeMask upto(int t) const {
+        SizeMask m = *this;
+        for (int i = t + 1; i < 128; ++i) m.clear(i);
+        return m;
+    }
+};
+
+/// The largest window the policy handles: 16, or the build's window rows when they are more (a 32 / 64-row build).
+inline constexpr int kPolicyMaxT = strata::kernels::kWindowMaxT > 16 ? strata::kernels::kWindowMaxT : 16;
+
 class CostLearner {
 public:
     static constexpr int kMaxT = 64;
@@ -250,6 +270,13 @@ public:
     bool fixed() const { return fixed_; }
     /// Learning a fixed table: every timed round also goes to learner() (raw round time, in its context bucket).  Off by default.
     void set_learning(bool on) { learning_ = on; }
+    /// --lookup-long-match M (0 = off): a lookup proposal whose context match is at least M tokens long, at a lookup acceptance
+    /// rate of at least `q`, takes the largest allowed window it fills, whatever the costs say.  The E/cost comparison is a
+    /// near-tie between 8 and 16 rows on edits (E(15)/c(16) ~ E(7)/c(8)), so live cost noise flipped it between runs; this
+    /// makes the choice a function of the token history alone.
+    /// The lookup acceptance rate (lookup_rate(match), 0..1) a long match must also have for --lookup-long-match.
+    static constexpr double kLongMatchMinRate = 0.9;
+    void set_long_match(int m, double min_rate = kLongMatchMinRate) { long_match_ = m; long_q_ = min_rate; }
     bool learning() const { return learning_; }
     /// Measuring the sizes the policy can pick (learning only): after kExploreAfter timed rounds, a lookup proposal (padded with filler rows up to
     /// pad_cap when the caller allows it, else long enough as it is) takes the window of a size that has fewer than kExploreN samples in the
@@ -356,10 +383,22 @@ private:
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> cost_{}, cost_n_{};   // round ms by context bucket and window size
     int bk_ = 0;                                           // the current context bucket
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
+    std::array<double, kMaxT + 1> lk_tok_{}, lk_n_{};      // tokens committed by lookup windows of that size (STRATA_LOOKUP_REAL)
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
+    int long_match_ = 0;                                   // --lookup-long-match (0 = off)
+    // dec2 (a 32 / 64-row build): the wide-window back-off.  A lookup window past 16 rows that commits fewer tokens than a
+    // 16-row window would at its cost (accepted + 1 < 16 * cost(t) / cost(16)) is a miss; two misses in a row keep the lookup at 16 rows for wide_cool_ rounds
+    // (32, doubling on each repeat up to 512; a wide window that pays resets both).  Counted in tokens, not time, so a run
+    // repeats.  It never fires in an 8 / 16-row build (no size past 16); STRATA_WIDE_BACKOFF=0 turns it off.
+    void note_wide(int t, int accepted);
+    int wide_cap() const;
+    int wide_miss_ = 0;
+    double wide_until_ = 0;
+    double wide_cool_ = 32;
+    double long_q_ = kLongMatchMinRate;                  // lookup acceptance rate a long match needs
     bool fixed_ = false;                                   // set_fixed_costs: no round time changes a cost
     bool learning_ = false;                                // set_learning: round times also go to learner_
     double busy_age_ = -1.0;                               // set_busy_age

@@ -585,10 +585,59 @@ double DraftPolicy::mtp_tokens(int t) const {
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
 }
 
+namespace {
+bool wide_backoff_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_WIDE_BACKOFF"); return !(e != nullptr && e[0] == '0'); }();
+    return on;
+}
+// dec2 (STRATA_LOOKUP_REAL): a lookup width's expected tokens are capped by what its lookups committed (a running
+// mean after kLookupRealN of them); the per-token survival model alone over-promised 16-row lookups on code edits
+bool lookup_real_on() {
+    // on by default in a 32 / 64-row build (kPolicyMaxT > 16); STRATA_LOOKUP_REAL=0 off, =1 on in any build
+    static const bool on = [] { const char* e = std::getenv("STRATA_LOOKUP_REAL");
+                                return e != nullptr && e[0] != '\0' ? e[0] == '1' : kPolicyMaxT > 16; }();
+    return on;
+}
+constexpr double kLookupRealN = 4.0;
+}  // namespace
+
+int DraftPolicy::wide_cap() const {
+    return max_t_ > 16 && rounds_ < wide_until_ ? 16 : max_t_;
+}
+
+void DraftPolicy::note_wide(int t, int accepted) {
+    if (t <= 16 || !wide_backoff_on()) return;
+    // a wide window paid if its tokens per ms beat what a 16-row window would have committed (at most 16) at its cost:
+    // a miss below 16 * cost(t) / cost(16) tokens (16 where the costs are not known or not wider)
+    const double c16 = cost_ms(16), ct = cost_ms(t);
+    const double need = c16 > 0.0 && ct > c16 ? 16.0 * ct / c16 : 16.0;
+    if ((double) (accepted + 1) < need) {
+        if (++wide_miss_ >= 2) {
+            wide_until_ = rounds_ + wide_cool_;
+            wide_cool_ = std::min(wide_cool_ * 2.0, 512.0);
+            wide_miss_ = 0;
+        }
+    } else {
+        wide_miss_ = 0;
+        wide_cool_ = 32;
+    }
+}
+
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pad_cap) const {
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
     if (lookup_k <= 0) return p;
+    // the wide-window back-off (note_wide): while it holds, the lookup's proposal is read as at most 15 tokens
+    lookup_k = std::min(lookup_k, wide_cap() - 1);
+    // --lookup-long-match: a long, reliable match takes the widest window its proposal fills (set_long_match)
+    if (long_match_ > 0 && match >= long_match_ && lookup_rate(match) >= long_q_) {
+        const int t = fit(std::min(lookup_k, max_t_ - 1) + 1);
+        if (t > p.t) {
+            p.lookup = true;
+            p.t = t;
+            return p;
+        }
+    }
     if (learning_ && !fixed_) {   // a learning stretch measures the sizes it has too few rounds of, when a proposal is long enough for one
         const int s = explore_size(lookup_k, pad_cap);
         if (s > 0) {
@@ -606,7 +655,8 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
         qi *= q;
         e += qi;
         if (!allowed(k + 1)) continue;
-        const double r = e / cost_ms(k + 1);
+        const double ek = lookup_real_on() && lk_n_[k + 1] >= kLookupRealN ? std::min(e, lk_tok_[k + 1]) : e;
+        const double r = ek / cost_ms(k + 1);
         if (r > best) { best = r; best_t = k + 1; }
     }
     const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
@@ -689,6 +739,10 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     }
     rounds_ += 1.0;
     if (lookup) {
+        note_wide(t, accepted);
+        const double a_lk = std::max(0.1, 1.0 / (lk_n_[t] + 1.0));
+        lk_tok_[t] = lk_n_[t] > 0 ? (1.0 - a_lk) * lk_tok_[t] + a_lk * (accepted + 1.0) : accepted + 1.0;
+        lk_n_[t] += 1.0;
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
@@ -925,6 +979,7 @@ void DraftPolicy::observe_committed(bool lookup, int t, int accepted, int match)
     if (lookup) {
         tried_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;   // tried now: not stale within this generation
+        note_wide(t, accepted);
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);

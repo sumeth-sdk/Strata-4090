@@ -1,5 +1,6 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/prefill/qsa_query_rows.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"
@@ -25,6 +26,7 @@
 #include <cstring>
 
 #include "strata/core/geometry.hpp"
+#include "strata/core/sm86_like.hpp"
 
 namespace strata::prefill {
 namespace {
@@ -3245,7 +3247,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               const float* __restrict__ w, float* __restrict__ mixed,
                                                               uint16_t* __restrict__ mixed16,
                                                               uint16_t* __restrict__ mixed_h,
-                                                              int64_t T) {
+                                                              int64_t T, int swz, bool pf) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_cuda_kernel geometry");
     union UpSmem {
@@ -3269,11 +3271,23 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     __shared__ UpSmem sm;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
     // blocks column-tile fastest: the blocks in flight share a token tile (its lo16 rows stay in L2, the epilogue's R
-    // reads run along rows)
-    const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
-    const int d0 = blockIdx.x * UC_BD;
-    // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM
-    for (int i = tid; i < UC_BM * HC; i += 256) {
+    // reads run along rows).  swz > 0 (STRATA_UC_SWZ): the column tiles in groups of swz, token tile fastest inside a
+    // group, so the blocks in flight share swz column tiles of w_up as well (only which tile a block computes changes)
+    int ct = (int) blockIdx.x, tt = (int) blockIdx.y;
+    if (swz > 0) {
+        const int nC = (int) gridDim.x, nT = (int) gridDim.y;
+        const int l = (int) blockIdx.y * nC + (int) blockIdx.x;
+        const int grp = l / (swz * nT), r = l - grp * swz * nT;
+        const int gc = min(swz, nC - grp * swz);
+        tt = r / gc;
+        ct = grp * swz + r % gc;
+    }
+    const int64_t t0 = (int64_t) tt * UC_BM;
+    const int d0 = ct * UC_BD;
+    // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM.  Not on
+    // a 6 MB L2 with two blocks an SM in flight (pf false, below): 164 blocks x 64 KB evict each other's rows before the
+    // epilogue, so R was read twice
+    for (int i = tid; pf && i < UC_BM * HC; i += 256) {
         const int64_t t = t0 + (i >> 2);
         if (t < T) uc_pf_l2(R + t * D + (i & 3) * N + d0);
     }
@@ -3603,8 +3617,35 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return good;
     });
     if (!ok) return false;
+    // The measured configuration of the two switches below: sm_86, the q4_lite build with STRATA_Q4_OPT on.  Elsewhere each keeps
+    // today's behaviour; each environment variable overrides it.
+    // (per card, review G6: a layer split over an sm_86 and another card asks this from both; a process-wide answer made by the first
+    // card would give the other one its defaults)
+    static strata::core::PerDeviceFlag<> uc_dev;
+    const bool uc_measured = uc_dev.get(dev, [](int d) {
+        int mj = 0, mn = 0;
+        const bool read = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess;
+        if (!read) cudaGetLastError();   // (clears only an error this probe raised)
+        return read && strata::core::sm86_like(mj, mn) && strata::core::q4_opt_enabled();
+    });
+    // STRATA_UC_SWZ: the block order (0 = column tile fastest, as before; G = column tiles in groups of G).  Default 8 in the measured
+    // configuration: the standalone bench at T 8,192 (prefill_gr_upmix_bench) 1.188 -> 1.092 ms, the three outputs' checksums equal at
+    // G = 2..32 (only which tile a block computes changes).
+    static const int swz_env = [] {
+        const char* v = std::getenv("STRATA_UC_SWZ");
+        return v != nullptr && v[0] != '\0' ? std::max(0, std::atoi(v)) : -1;
+    }();
+    const int swz = swz_env >= 0 ? swz_env : uc_measured ? 8 : 0;
+    // STRATA_UC_PF: the L2 prefetch of the epilogue's R rows (1 on, 0 off).  Default off in the measured configuration: the bench
+    // 1.095 -> 0.995 ms with G 8, the three checksums equal (ncu with it: 570 MB read for ~276 MB of distinct data).
+    static const int pf_env = [] {
+        const char* v = std::getenv("STRATA_UC_PF");
+        return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1;
+    }();
+    const bool pf = pf_env >= 0 ? pf_env == 1 : !uc_measured;
     gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, swz, pf);
     check("gr_upmix");
     return true;
 #endif
