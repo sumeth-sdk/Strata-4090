@@ -32,7 +32,11 @@ int main() {
     std::puts("router_fuse_parity: skip (not a q4_lite build)");
     return 0;
 #else
+#ifdef _WIN32
+    if (std::getenv("STRATA_ROUTER_FUSE") == nullptr) _putenv_s("STRATA_ROUTER_FUSE", "1");   // the fused router is opt-in in the engine
+#else
     setenv("STRATA_ROUTER_FUSE", "1", 0);   // the fused router is opt-in in the engine
+#endif
     if (!k::router_aux_plan_t1_on()) { std::puts("router_fuse_parity: skip (the fused router is off here)"); return 0; }
     const int NE = 256, K = 8, N = 2048;
     const long long capx = 16LL * K;
