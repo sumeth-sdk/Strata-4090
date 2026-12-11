@@ -20,7 +20,7 @@ inline unsigned w2_3090_mask() {
     if (dev != last) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return 0;
-        // the RTX 3090 (8.6, 82 SMs); with STRATA_SM89_AS_86=1 an 8.9 card too (any SM count: the A/B on an RTX 4090)
+        // the RTX 3090 (8.6, 82 SMs), and an 8.9 card (RTX 4090) unless STRATA_SM89_AS_86=0; the mask itself stays opt-in
         match = (prop.major == 8 && prop.minor == 6 && prop.multiProcessorCount == 82) ||
                 (prop.major == 8 && prop.minor == 9 && strata::core::sm89_as_86());
         last = dev;

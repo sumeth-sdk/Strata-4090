@@ -74731,13 +74731,13 @@
    "reads": [
     {
      "file": "engine/include/strata/core/sm86_like.hpp",
-     "line": 12,
+     "line": 19,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -74745,9 +74745,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "core",
-   "note": "1 = an sm_89 card (RTX 4090) also takes the alesha-pro fork's sm_86 paths and Qwen4 draft defaults (strata/core/sm86_like.hpp), for the A/B on a 4090; 0 / unset: sm_86 only. Also needs STRATA_W2_3090 for the w2_3090 kernels",
+   "note": "0 = an sm_89 card (RTX 4090) no longer takes the alesha-pro fork's sm_86 paths and Qwen4 draft defaults (strata/core/sm86_like.hpp); default on: RTX 4090, Qwen4 35B-A3B UD-Q4_K_XL, decode rename edit 508.8 -> 808.4 tok/s, refactor 381.1 -> 550.0, prose 241.8 -> 268.6, plain even; quant_quality top-1 100 %, KL 0",
    "retire_after": "",
    "retired_in": ""
   },

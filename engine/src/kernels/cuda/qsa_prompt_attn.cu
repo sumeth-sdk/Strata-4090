@@ -3842,7 +3842,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
     const int real_cc = strata::cc_of(major, minor);
     const int eff_cc = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
     if (eff_cc < 80) return false;
-    // measured on the RTX 3090 only (sm_86; an sm_89 card with STRATA_SM89_AS_86=1): elsewhere the gate stays a separate step, as
+    // measured on the RTX 3090 (sm_86) and taken by an sm_89 card unless STRATA_SM89_AS_86=0: elsewhere the gate stays a separate step, as
     // upstream (this epilogue is FP32-level accurate but not bitwise to it)
     if (!strata::core::sm86_like(major, minor)) return false;
     if (g_pa_imma < 0) {
